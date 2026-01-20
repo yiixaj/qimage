@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Procesador de Imágenes Médicas</title>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/dicom-parser@1.8.13/dist/dicomParser.min.js"></script>
+    <script src="https://unpkg.com/cornerstone-core@2.6.1/dist/cornerstone.min.js"></script>
+    <script src="https://unpkg.com/cornerstone-wado-image-loader@4.1.3/dist/cornerstoneWADOImageLoader.bundle.min.js"></script>
+</head>
+<body>
+    <div id="root"></div>
+    
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // Configurar cornerstone para DICOM
+        if (typeof cornerstoneWADOImageLoader !== 'undefined') {
+            cornerstoneWADOImageLoader.external.cornerstone = cornerstone;
+            cornerstoneWADOImageLoader.external.dicomParser = dicomParser;
+            
+            // Configurar codecs
+            const config = {
+                maxWebWorkers: 1,
+                startWebWorkersOnDemand: true,
+                taskConfiguration: {
+                    decodeTask: {
+                        initializeCodecsOnStartup: false,
+                    }
+                }
+            };
+            cornerstoneWADOImageLoader.webWorkerManager.initialize(config);
+        }
+
+        const Upload = ({ className }) => (
+            <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+            </svg>
+        );
+
+        const Download = ({ className }) => (
+            <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            </svg>
+        );
+
+        const RotateCcw = ({ className }) => (
+            <svg className={className} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+        );
+
+        const MedicalImageProcessor = () => {
+            const [image, setImage] = useState(null);
+            const [processedImage, setProcessedImage] = useState(null);
+            const [fileType, setFileType] = useState(null);
+            const [dicomMetadata, setDicomMetadata] = useState(null);
+            const [isProcessing, setIsProcessing] = useState(false);
+            const originalCanvasRef = useRef(null);
+            const processedCanvasRef = useRef(null);
+            const processingTimeoutRef = useRef(null);
+            const [claheClipLimit, setClaheClipLimit] = useState(2.0);
+            const [claheTileSize, setClaheTileSize] = useState(8);
+            const [guidedRadius, setGuidedRadius] = useState(5);
+            const [guidedEps, setGuidedEps] = useState(0.01);
+            const [unsharpAmount, setUnsharpAmount] = useState(1.5);
+            const [unsharpRadius, setUnsharpRadius] = useState(2);
+            const [unsharpThreshold, setUnsharpThreshold] = useState(0);
+
+            const loadDicomImage = async (arrayBuffer) => {
+                try {
+                    const byteArray = new Uint8Array(arrayBuffer);
+                    
+                    // Intentar con cornerstone (soporta compresión)
+                    if (typeof cornerstone !== 'undefined') {
+                        try {
+                            // Convertir arrayBuffer a blob URL
+                            const blob = new Blob([byteArray], { type: 'application/dicom' });
+                            const url = URL.createObjectURL(blob);
+                            const imageId = 'wadouri:' + url;
+                            
+                            // Cargar imagen con cornerstone
+                            const image = await cornerstone.loadImage(imageId);
+                            
+                            // Extraer metadata básica
+                            const dataSet = dicomParser.parseDicom(byteArray);
+                            const metadata = {
+                                patientName: dataSet.string('x00100010') || 'No disponible',
+                                studyDate: dataSet.string('x00080020') || 'No disponible',
+                                modality: dataSet.string('x00080060') || 'No disponible',
+                                rows: image.rows,
+                                cols: image.columns,
+                                transferSyntax: dataSet.string('x00020010') || 'No disponible'
+                            };
+                            setDicomMetadata(metadata);
+                            
+                            // Crear canvas y renderizar
+                            const canvas = document.createElement('canvas');
+                            canvas.width = image.columns;
+                            canvas.height = image.rows;
+                            const ctx = canvas.getContext('2d');
+                            const imageData = ctx.createImageData(image.columns, image.rows);
+                            
+                            // Obtener pixel data de cornerstone
+                            const pixelData = image.getPixelData();
+                            
+                            // Calcular ventana
+                            let min = pixelData[0], max = pixelData[0];
+                            for (let i = 0; i < pixelData.length; i++) {
+                                if (pixelData[i] < min) min = pixelData[i];
+                                if (pixelData[i] > max) max = pixelData[i];
+                            }
+                            
+                            // Usar ventana del DICOM si existe
+                            if (image.windowCenter && image.windowWidth) {
+                                min = image.windowCenter - image.windowWidth / 2;
+                                max = image.windowCenter + image.windowWidth / 2;
+                            }
+                            
+                            const range = max - min || 1;
+                            const invert = image.photometricInterpretation === 'MONOCHROME1';
+                            
+                            // Convertir a RGB
+                            for (let i = 0; i < pixelData.length; i++) {
+                                let normalized = ((pixelData[i] - min) / range) * 255;
+                                normalized = Math.max(0, Math.min(255, normalized));
+                                
+                                if (invert) {
+                                    normalized = 255 - normalized;
+                                }
+                                
+                                const idx = i * 4;
+                                imageData.data[idx] = normalized;
+                                imageData.data[idx + 1] = normalized;
+                                imageData.data[idx + 2] = normalized;
+                                imageData.data[idx + 3] = 255;
+                            }
+                            
+                            ctx.putImageData(imageData, 0, 0);
+                            
+                            // Limpiar blob URL
+                            URL.revokeObjectURL(url);
+                            
+                            const img = new Image();
+                            img.onload = () => {
+                                setImage(img);
+                                drawOriginalImage(img);
+                            };
+                            img.src = canvas.toDataURL();
+                            return;
+                            
+                        } catch (cornerstoneError) {
+                            console.warn('Cornerstone falló, intentando método básico:', cornerstoneError);
+                        }
+                    }
+                    
+                    // Método básico (sin compresión)
+                    const dataSet = dicomParser.parseDicom(byteArray);
+                    
+                    const rows = dataSet.uint16('x00280010');
+                    const cols = dataSet.uint16('x00280011');
+                    const bitsAllocated = dataSet.uint16('x00280100');
+                    const bitsStored = dataSet.uint16('x00280101') || bitsAllocated;
+                    const pixelRepresentation = dataSet.uint16('x00280103') || 0;
+                    const samplesPerPixel = dataSet.uint16('x00280002') || 1;
+                    const photometricInterpretation = dataSet.string('x00280004') || '';
+                    const transferSyntax = dataSet.string('x00020010') || '';
+                    
+                    const metadata = {
+                        patientName: dataSet.string('x00100010') || 'No disponible',
+                        studyDate: dataSet.string('x00080020') || 'No disponible',
+                        modality: dataSet.string('x00080060') || 'No disponible',
+                        rows: rows,
+                        cols: cols,
+                        bitsAllocated: bitsAllocated,
+                        transferSyntax: transferSyntax
+                    };
+                    setDicomMetadata(metadata);
+                    
+                    // Verificar compresión
+                    const compressedSyntaxes = [
+                        '1.2.840.10008.1.2.4.50',
+                        '1.2.840.10008.1.2.4.51',
+                        '1.2.840.10008.1.2.4.57',
+                        '1.2.840.10008.1.2.4.70',
+                        '1.2.840.10008.1.2.4.90',
+                        '1.2.840.10008.1.2.4.91',
+                    ];
+                    
+                    if (compressedSyntaxes.includes(transferSyntax)) {
+                        alert('Este archivo DICOM usa compresión (' + transferSyntax + ') que no está soportada. Las librerías de decodificación no se cargaron correctamente. Por favor, usa un archivo DICOM sin comprimir.');
+                        return;
+                    }
+                    
+                    const pixelDataElement = dataSet.elements.x7fe00010;
+                    if (!pixelDataElement) {
+                        alert('No se encontraron datos de píxeles en este archivo DICOM.');
+                        return;
+                    }
+                    
+                    const canvas = document.createElement('canvas');
+                    canvas.width = cols;
+                    canvas.height = rows;
+                    const ctx = canvas.getContext('2d');
+                    const imageData = ctx.createImageData(cols, rows);
+                    
+                    const pixelDataOffset = pixelDataElement.dataOffset;
+                    const numPixels = rows * cols * samplesPerPixel;
+                    
+                    if (bitsAllocated === 16) {
+                        let values;
+                        if (pixelRepresentation === 1) {
+                            values = new Int16Array(byteArray.buffer, pixelDataOffset, numPixels);
+                        } else {
+                            values = new Uint16Array(byteArray.buffer, pixelDataOffset, numPixels);
+                        }
+                        
+                        let min = values[0], max = values[0];
+                        for (let i = 0; i < values.length; i++) {
+                            if (values[i] < min) min = values[i];
+                            if (values[i] > max) max = values[i];
+                        }
+                        
+                        const windowCenter = dataSet.floatString('x00281050');
+                        const windowWidth = dataSet.floatString('x00281051');
+                        
+                        if (windowCenter && windowWidth) {
+                            min = windowCenter - windowWidth / 2;
+                            max = windowCenter + windowWidth / 2;
+                        }
+                        
+                        const range = max - min || 1;
+                        const invert = photometricInterpretation === 'MONOCHROME1';
+                        
+                        for (let i = 0; i < numPixels; i++) {
+                            let normalized = ((values[i] - min) / range) * 255;
+                            normalized = Math.max(0, Math.min(255, normalized));
+                            
+                            if (invert) {
+                                normalized = 255 - normalized;
+                            }
+                            
+                            const idx = i * 4;
+                            imageData.data[idx] = normalized;
+                            imageData.data[idx + 1] = normalized;
+                            imageData.data[idx + 2] = normalized;
+                            imageData.data[idx + 3] = 255;
+                        }
+                    } else if (bitsAllocated === 8) {
+                        const pixelArray = new Uint8Array(byteArray.buffer, pixelDataOffset, numPixels);
+                        const invert = photometricInterpretation === 'MONOCHROME1';
+                        
+                        for (let i = 0; i < numPixels; i++) {
+                            let value = pixelArray[i];
+                            if (invert) {
+                                value = 255 - value;
+                            }
+                            const idx = i * 4;
+                            imageData.data[idx] = value;
+                            imageData.data[idx + 1] = value;
+                            imageData.data[idx + 2] = value;
+                            imageData.data[idx + 3] = 255;
+                        }
+                    } else {
+                        alert('Bits Allocated no soportado: ' + bitsAllocated);
+                        return;
+                    }
+                    
+                    ctx.putImageData(imageData, 0, 0);
+                    
+                    const img = new Image();
+                    img.onload = () => {
+                        setImage(img);
+                        drawOriginalImage(img);
+                    };
+                    img.src = canvas.toDataURL();
+                    
+                } catch (error) {
+                    console.error('Error detallado al cargar DICOM:', error);
+                    alert('Error al cargar el archivo DICOM:\n' + error.message + '\n\nPor favor, verifica que el archivo sea un DICOM válido.');
+                }
+            };
+
+            const handleImageUpload = (e) => {
+                const file = e.target.files[0];
+                if (file) {
+                    const fileName = file.name.toLowerCase();
+                    if (fileName.endsWith('.dcm') || fileName.endsWith('.dicom')) {
+                        setFileType('DICOM');
+                        const reader = new FileReader();
+                        reader.onload = async (event) => {
+                            await loadDicomImage(event.target.result);
+                        };
+                        reader.readAsArrayBuffer(file);
+                    } else {
+                        setFileType('Imagen');
+                        setDicomMetadata(null);
+                        const reader = new FileReader();
+                        reader.onload = (event) => {
+                            const img = new Image();
+                            img.onload = () => {
+                                setImage(img);
+                                drawOriginalImage(img);
+                            };
+                            img.src = event.target.result;
+                        };
+                        reader.readAsDataURL(file);
+                    }
+                }
+            };
+
+            const drawOriginalImage = (img) => {
+                const canvas = originalCanvasRef.current;
+                const ctx = canvas.getContext('2d');
+                canvas.width = img.width;
+                canvas.height = img.height;
+                ctx.drawImage(img, 0, 0);
+            };
+
+            // Procesar imagen cuando cambien los parámetros con debounce
+            useEffect(() => {
+                if (image) {
+                    // Cancelar procesamiento anterior
+                    if (processingTimeoutRef.current) {
+                        clearTimeout(processingTimeoutRef.current);
+                    }
+                    
+                    // Esperar 300ms después del último cambio
+                    processingTimeoutRef.current = setTimeout(() => {
+                        processImage();
+                    }, 300);
+                }
+                
+                return () => {
+                    if (processingTimeoutRef.current) {
+                        clearTimeout(processingTimeoutRef.current);
+                    }
+                };
+            }, [image, claheClipLimit, claheTileSize, guidedRadius, guidedEps, unsharpAmount, unsharpRadius, unsharpThreshold]);
+
+            const applyCLAHE = (imageData, clipLimit, tileSize) => {
+                const data = imageData.data;
+                const width = imageData.width;
+                const height = imageData.height;
+                const output = new Uint8ClampedArray(data);
+                for (let i = 0; i < data.length; i += 4) {
+                    const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+                    output[i] = output[i + 1] = output[i + 2] = gray;
+                }
+                const tilesX = Math.ceil(width / tileSize);
+                const tilesY = Math.ceil(height / tileSize);
+                for (let ty = 0; ty < tilesY; ty++) {
+                    for (let tx = 0; tx < tilesX; tx++) {
+                        const x0 = tx * tileSize;
+                        const y0 = ty * tileSize;
+                        const x1 = Math.min(x0 + tileSize, width);
+                        const y1 = Math.min(y0 + tileSize, height);
+                        const hist = new Array(256).fill(0);
+                        for (let y = y0; y < y1; y++) {
+                            for (let x = x0; x < x1; x++) {
+                                const idx = (y * width + x) * 4;
+                                hist[output[idx]]++;
+                            }
+                        }
+                        const clipValue = ((y1 - y0) * (x1 - x0) * clipLimit) / 256;
+                        let excess = 0;
+                        for (let i = 0; i < 256; i++) {
+                            if (hist[i] > clipValue) {
+                                excess += hist[i] - clipValue;
+                                hist[i] = clipValue;
+                            }
+                        }
+                        const redistribution = excess / 256;
+                        for (let i = 0; i < 256; i++) {
+                            hist[i] += redistribution;
+                        }
+                        const cdf = new Array(256);
+                        cdf[0] = hist[0];
+                        for (let i = 1; i < 256; i++) {
+                            cdf[i] = cdf[i - 1] + hist[i];
+                        }
+                        const cdfMin = cdf.find(v => v > 0) || 0;
+                        const cdfMax = cdf[255];
+                        const cdfRange = cdfMax - cdfMin || 1;
+                        for (let y = y0; y < y1; y++) {
+                            for (let x = x0; x < x1; x++) {
+                                const idx = (y * width + x) * 4;
+                                const val = output[idx];
+                                const newVal = Math.round(((cdf[val] - cdfMin) / cdfRange) * 255);
+                                output[idx] = output[idx + 1] = output[idx + 2] = newVal;
+                            }
+                        }
+                    }
+                }
+                return new ImageData(output, width, height);
+            };
+
+            const applyGuidedFilter = (imageData, radius, eps) => {
+                const data = imageData.data;
+                const width = imageData.width;
+                const height = imageData.height;
+                const output = new Uint8ClampedArray(data);
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        let sumR = 0, sumG = 0, sumB = 0, count = 0;
+                        for (let dy = -radius; dy <= radius; dy++) {
+                            for (let dx = -radius; dx <= radius; dx++) {
+                                const nx = x + dx;
+                                const ny = y + dy;
+                                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                                    const idx = (ny * width + nx) * 4;
+                                    sumR += data[idx];
+                                    sumG += data[idx + 1];
+                                    sumB += data[idx + 2];
+                                    count++;
+                                }
+                            }
+                        }
+                        const idx = (y * width + x) * 4;
+                        const meanR = sumR / count;
+                        const meanG = sumG / count;
+                        const meanB = sumB / count;
+                        const alpha = 1 / (1 + eps * 1000);
+                        output[idx] = data[idx] * alpha + meanR * (1 - alpha);
+                        output[idx + 1] = data[idx + 1] * alpha + meanG * (1 - alpha);
+                        output[idx + 2] = data[idx + 2] * alpha + meanB * (1 - alpha);
+                    }
+                }
+                return new ImageData(output, width, height);
+            };
+
+            const applyUnsharpMask = (imageData, amount, radius, threshold) => {
+                const data = imageData.data;
+                const width = imageData.width;
+                const height = imageData.height;
+                const output = new Uint8ClampedArray(data);
+                const blurred = new Uint8ClampedArray(data);
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x++) {
+                        let sumR = 0, sumG = 0, sumB = 0, weightSum = 0;
+                        for (let dy = -radius; dy <= radius; dy++) {
+                            for (let dx = -radius; dx <= radius; dx++) {
+                                const nx = x + dx;
+                                const ny = y + dy;
+                                if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+                                    const dist = Math.sqrt(dx * dx + dy * dy);
+                                    const weight = Math.exp(-(dist * dist) / (2 * radius * radius));
+                                    const idx = (ny * width + nx) * 4;
+                                    sumR += data[idx] * weight;
+                                    sumG += data[idx + 1] * weight;
+                                    sumB += data[idx + 2] * weight;
+                                    weightSum += weight;
+                                }
+                            }
+                        }
+                        const idx = (y * width + x) * 4;
+                        blurred[idx] = sumR / weightSum;
+                        blurred[idx + 1] = sumG / weightSum;
+                        blurred[idx + 2] = sumB / weightSum;
+                    }
+                }
+                for (let i = 0; i < data.length; i += 4) {
+                    const diffR = data[i] - blurred[i];
+                    const diffG = data[i + 1] - blurred[i + 1];
+                    const diffB = data[i + 2] - blurred[i + 2];
+                    if (Math.abs(diffR) > threshold) {
+                        output[i] = Math.min(255, Math.max(0, data[i] + diffR * amount));
+                    }
+                    if (Math.abs(diffG) > threshold) {
+                        output[i + 1] = Math.min(255, Math.max(0, data[i + 1] + diffG * amount));
+                    }
+                    if (Math.abs(diffB) > threshold) {
+                        output[i + 2] = Math.min(255, Math.max(0, data[i + 2] + diffB * amount));
+                    }
+                }
+                return new ImageData(output, width, height);
+            };
+
+            // Procesar imagen completa
+            const processImage = async () => {
+                setIsProcessing(true);
+                
+                // Dar tiempo al navegador para actualizar la UI
+                await new Promise(resolve => setTimeout(resolve, 10));
+                
+                try {
+                    const canvas = originalCanvasRef.current;
+                    const ctx = canvas.getContext('2d');
+                    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    
+                    // Aplicar filtros en secuencia
+                    let processed = applyCLAHE(imageData, claheClipLimit, claheTileSize);
+                    processed = applyGuidedFilter(processed, guidedRadius, guidedEps);
+                    processed = applyUnsharpMask(processed, unsharpAmount, unsharpRadius, unsharpThreshold);
+                    
+                    // Dibujar resultado
+                    const processedCanvas = processedCanvasRef.current;
+                    processedCanvas.width = canvas.width;
+                    processedCanvas.height = canvas.height;
+                    const processedCtx = processedCanvas.getContext('2d');
+                    processedCtx.putImageData(processed, 0, 0);
+                    
+                    setProcessedImage(processedCanvas.toDataURL());
+                } finally {
+                    setIsProcessing(false);
+                }
+            };
+
+            const downloadImage = () => {
+                if (processedImage) {
+                    const link = document.createElement('a');
+                    link.download = 'imagen_procesada.png';
+                    link.href = processedImage;
+                    link.click();
+                }
+            };
+
+            const resetParameters = () => {
+                setClaheClipLimit(2.0);
+                setClaheTileSize(8);
+                setGuidedRadius(5);
+                setGuidedEps(0.01);
+                setUnsharpAmount(1.5);
+                setUnsharpRadius(2);
+                setUnsharpThreshold(0);
+            };
+
+            return (
+                <div className="flex h-screen bg-gradient-to-br from-blue-50 to-indigo-100">
+                    <div className="w-80 bg-white shadow-2xl overflow-y-auto">
+                        <div className="p-6">
+                            <h1 className="text-2xl font-bold text-gray-800 mb-6">Procesador de Imágenes Médicas</h1>
+                            <div className="mb-6">
+                                <label className="flex flex-col items-center justify-center w-full h-28 border-2 border-dashed border-gray-300 rounded-lg cursor-pointer hover:bg-gray-50 transition">
+                                    <Upload className="w-10 h-10 text-gray-400 mb-2" />
+                                    <span className="text-xs text-gray-500 text-center px-2">Cargar imagen</span>
+                                    <span className="text-xs text-gray-400 mt-1">JPG, PNG, DICOM (.dcm)</span>
+                                    <input type="file" className="hidden" accept="image/*,.dcm,.dicom" onChange={handleImageUpload} />
+                                </label>
+                                {fileType && (
+                                    <div className="mt-2 text-xs text-center">
+                                        <span className="px-2 py-1 bg-blue-100 text-blue-700 rounded">{fileType}</span>
+                                    </div>
+                                )}
+                            </div>
+                            {dicomMetadata && (
+                                <div className="mb-4 p-3 bg-blue-50 rounded-lg text-xs">
+                                    <h4 className="font-semibold text-blue-800 mb-2">Metadata DICOM:</h4>
+                                    <div className="space-y-1 text-blue-700">
+                                        <p><strong>Paciente:</strong> {dicomMetadata.patientName}</p>
+                                        <p><strong>Fecha:</strong> {dicomMetadata.studyDate}</p>
+                                        <p><strong>Modalidad:</strong> {dicomMetadata.modality}</p>
+                                        <p><strong>Dimensiones:</strong> {dicomMetadata.cols}x{dicomMetadata.rows}</p>
+                                    </div>
+                                </div>
+                            )}
+                            {image && (
+                                <>
+                                    <button onClick={resetParameters} className="w-full flex items-center justify-center gap-2 px-4 py-2 mb-6 bg-gray-500 text-white rounded-lg hover:bg-gray-600 transition text-sm">
+                                        <RotateCcw className="w-4 h-4" />
+                                        Resetear Parámetros
+                                    </button>
+                                    
+                                    {isProcessing && (
+                                        <div className="mb-4 p-2 bg-yellow-50 border border-yellow-200 rounded text-xs text-yellow-800 text-center">
+                                            ⏳ Procesando imagen...
+                                        </div>
+                                    )}
+                                    <div className="space-y-6">
+                                        <div className="border-b pb-4">
+                                            <h3 className="text-lg font-semibold text-gray-700 mb-3">CLAHE</h3>
+                                            <div className="space-y-3">
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Clip Limit: {claheClipLimit.toFixed(1)}</label>
+                                                    <input type="range" min="1" max="5" step="0.1" value={claheClipLimit} onChange={(e) => setClaheClipLimit(parseFloat(e.target.value))} className="w-full" />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Tile Size: {claheTileSize}</label>
+                                                    <input type="range" min="4" max="16" step="2" value={claheTileSize} onChange={(e) => setClaheTileSize(parseInt(e.target.value))} className="w-full" />
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div className="border-b pb-4">
+                                            <h3 className="text-lg font-semibold text-gray-700 mb-3">Filtro Guiado</h3>
+                                            <div className="space-y-3">
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Radio: {guidedRadius}</label>
+                                                    <input type="range" min="1" max="15" step="1" value={guidedRadius} onChange={(e) => setGuidedRadius(parseInt(e.target.value))} className="w-full" />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Epsilon: {guidedEps.toFixed(3)}</label>
+                                                    <input type="range" min="0.001" max="0.1" step="0.001" value={guidedEps} onChange={(e) => setGuidedEps(parseFloat(e.target.value))} className="w-full" />
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div className="pb-4">
+                                            <h3 className="text-lg font-semibold text-gray-700 mb-3">Unsharp Mask</h3>
+                                            <div className="space-y-3">
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Amount: {unsharpAmount.toFixed(1)}</label>
+                                                    <input type="range" min="0" max="3" step="0.1" value={unsharpAmount} onChange={(e) => setUnsharpAmount(parseFloat(e.target.value))} className="w-full" />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Radio: {unsharpRadius}</label>
+                                                    <input type="range" min="1" max="10" step="1" value={unsharpRadius} onChange={(e) => setUnsharpRadius(parseInt(e.target.value))} className="w-full" />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Threshold: {unsharpThreshold}</label>
+                                                    <input type="range" min="0" max="50" step="1" value={unsharpThreshold} onChange={(e) => setUnsharpThreshold(parseInt(e.target.value))} className="w-full" />
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <button onClick={downloadImage} className="w-full flex items-center justify-center gap-2 px-6 py-3 mt-6 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition font-semibold">
+                                        <Download className="w-5 h-5" />
+                                        Descargar Imagen
+                                    </button>
+                                </>
+                            )}
+                        </div>
+                    </div>
+                    <div className="flex-1 p-6 overflow-auto">
+                        {!image ? (
+                            <div className="h-full flex items-center justify-center">
+                                <div className="text-center text-gray-400">
+                                    <Upload className="w-20 h-20 mx-auto mb-4 opacity-50" />
+                                    <p className="text-xl">Carga una imagen para comenzar</p>
+                                    <p className="text-sm mt-2">Soporta: JPG, PNG, DICOM (.dcm)</p>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="h-full flex flex-col">
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 flex-1">
+                                    <div className="bg-white rounded-lg shadow-xl p-6 flex flex-col">
+                                        <h3 className="text-xl font-semibold text-gray-700 mb-4 text-center">Imagen Original</h3>
+                                        <div className="flex-1 flex items-center justify-center overflow-auto bg-gray-50 rounded-lg p-4">
+                                            <canvas ref={originalCanvasRef} className="max-w-full max-h-full object-contain border-2 border-gray-200" />
+                                        </div>
+                                    </div>
+                                    <div className="bg-white rounded-lg shadow-xl p-6 flex flex-col">
+                                        <h3 className="text-xl font-semibold text-gray-700 mb-4 text-center">Imagen Procesada</h3>
+                                        <div className="flex-1 flex items-center justify-center overflow-auto bg-gray-50 rounded-lg p-4">
+                                            <canvas ref={processedCanvasRef} className="max-w-full max-h-full object-contain border-2 border-indigo-200" />
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        ReactDOM.render(<MedicalImageProcessor />, document.getElementById('root'));
+    </script>
+</body>
+</html>
