@@ -579,7 +579,7 @@
                                                     <input type="range" min="1" max="5" step="0.1" value={claheClipLimit} onChange={(e) => setClaheClipLimit(parseFloat(e.target.value))} className="w-full" />
                                                 </div>
                                                 <div>
-                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Tile Size: {claheTileSize}</label>
+                                                    <label className="block text-xs font-medium text-gray-600 mb-1">Tile Size: {claheTileSize}x{claheTileSize}</label>
                                                     <input type="range" min="4" max="16" step="2" value={claheTileSize} onChange={(e) => setClaheTileSize(parseInt(e.target.value))} className="w-full" />
                                                 </div>
                                             </div>
@@ -658,4 +658,5 @@
         ReactDOM.render(<MedicalImageProcessor />, document.getElementById('root'));
     </script>
 </body>
+
 </html>
